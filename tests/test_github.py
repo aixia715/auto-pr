@@ -59,3 +59,20 @@ def test_create_pr_returns_url(monkeypatch):
     url = gh.create_pr("x/y", head="auto-pr/issue-3", base="main",
                        title="fix", body="Closes #3")
     assert url == "https://github.com/x/y/pull/15"
+
+
+def test_find_open_pr_no_false_match_on_longer_number(monkeypatch):
+    # PR closes #120, must NOT be treated as a PR for issue #12
+    payload = json.dumps([{"url": "https://github.com/x/y/pull/9",
+                           "body": "Closes #120"}])
+    monkeypatch.setattr(gh.shell, "run",
+                        _fake_run_factory([("pr list", 0, payload)]))
+    assert gh.find_open_pr_for_issue("x/y", 12) is None
+
+
+def test_find_open_pr_matches_exact_number_with_boundary(monkeypatch):
+    payload = json.dumps([{"url": "https://github.com/x/y/pull/9",
+                           "body": "Closes #12."}])
+    monkeypatch.setattr(gh.shell, "run",
+                        _fake_run_factory([("pr list", 0, payload)]))
+    assert gh.find_open_pr_for_issue("x/y", 12) == "https://github.com/x/y/pull/9"

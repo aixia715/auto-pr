@@ -1,4 +1,5 @@
 import json
+import re
 from auto_pr import shell
 from auto_pr.models import Issue
 
@@ -40,11 +41,11 @@ def find_open_pr_for_issue(owner_repo: str, number: int) -> str | None:
     ])
     if res.returncode != 0 or not res.stdout.strip():
         return None
-    needle_hash = f"#{number}"
-    needle_branch = f"auto-pr/issue-{number}"
+    hash_re = re.compile(rf"#{number}(?!\d)")
+    branch_re = re.compile(rf"auto-pr/issue-{number}(?!\d)")
     for pr in json.loads(res.stdout):
         body = pr.get("body") or ""
-        if needle_hash in body or needle_branch in body:
+        if hash_re.search(body) or branch_re.search(body):
             return pr["url"]
     return None
 
