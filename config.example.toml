@@ -1,0 +1,16 @@
+# 复制为 config.toml 并填写;config.toml 已被 .gitignore 忽略。
+# chmod 600 config.toml 以保护密钥。
+[smtp]
+host = ""          # 如 smtp.gmail.com
+port = 587
+user = ""          # 发件邮箱
+password = ""      # app password(不是登录密码)
+from = ""          # 留空则用 user
+to = ""            # 收件人邮箱
+
+[run]
+scan_root = "~/code"
+max_per_repo = 3
+max_total = 9
+fix_timeout_seconds = 1800
+# claude_model = ""   # 可选,留空用默认
