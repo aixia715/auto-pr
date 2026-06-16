@@ -1,5 +1,6 @@
 config.toml
 logs/
 work/
+.venv/
 __pycache__/
 *.pyc
