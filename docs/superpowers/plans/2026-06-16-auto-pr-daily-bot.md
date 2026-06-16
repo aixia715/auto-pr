@@ -1324,6 +1324,7 @@ from auto_pr.models import ResultRow
 
 _STATUS_LABEL = {
     "fixed": "✅ 已修并提 PR",
+    "would_fix": "🔍 将会修复(dry-run,未实际改动)",
     "skipped": "⏭️ 跳过",
     "failed": "❌ 修复失败",
     "deferred": "⏸️ 本次未处理",
@@ -1334,10 +1335,13 @@ def build_html(stats: dict, rows: list[ResultRow]) -> str:
     def esc(s):
         return _html.escape(str(s or ""))
 
+    would = stats.get("would_fix", 0)
+    would_html = f"将修复(dry-run) <b>{would}</b>、" if would else ""
     overview = (
         f"<p>扫描 <b>{stats.get('repos', 0)}</b> 个仓库,"
         f"共 <b>{stats.get('issues', 0)}</b> 个开放 issue。"
         f"本次修复 <b>{stats.get('fixed', 0)}</b>、"
+        f"{would_html}"
         f"跳过 <b>{stats.get('skipped', 0)}</b>、"
         f"失败 <b>{stats.get('failed', 0)}</b>、"
         f"未处理 <b>{stats.get('deferred', 0)}</b>。</p>"
@@ -1457,6 +1461,37 @@ def test_run_end_to_end_with_stubs(monkeypatch, tmp_path):
     assert all(r.number != 99 for r in captured["rows"])  # 标签过滤掉
     assert captured["stats"]["fixed"] == 1
     assert captured["stats"]["skipped"] == 1
+
+
+def test_run_dry_run_does_not_fix(monkeypatch, tmp_path):
+    cfg = type("C", (), {})()
+    cfg.scan_root = "/code"; cfg.max_per_repo = 3; cfg.max_total = 9
+    cfg.fix_timeout_seconds = 60; cfg.claude_model = None
+    cfg.smtp_host = "h"; cfg.to = "t"
+    monkeypatch.setattr(orch, "load_config", lambda p: cfg)
+
+    repo = Repo("reflow", "/code/reflow", "o/reflow", "main")
+    monkeypatch.setattr(orch, "discover_repos", lambda root: [repo])
+    issues = [Issue(12, "Fix crash", "trace", [])]
+    monkeypatch.setattr(orch.github, "list_open_issues", lambda r: issues)
+    monkeypatch.setattr(orch.github, "find_open_pr_for_issue", lambda r, n: None)
+    cls = Classification(fixable=[FixableItem(12, 1, None, "clear")], skipped=[])
+    monkeypatch.setattr(orch, "classify", lambda repo, iss, model=None: cls)
+
+    def boom(*a, **k):
+        raise AssertionError("dry-run 不应调用 fix_issue")
+    monkeypatch.setattr(orch, "fix_issue", boom)
+
+    captured = {}
+    monkeypatch.setattr(orch, "build_html", lambda stats, rows: (captured.update(stats=stats, rows=rows), "<html>")[1])
+    monkeypatch.setattr(orch, "send_email", lambda config, subject, html: captured.update(subject=subject))
+
+    orch.run("dummy", work_root=str(tmp_path), log_dir=str(tmp_path), dry_run=True)
+
+    assert any(r.status == "would_fix" and r.number == 12 for r in captured["rows"])
+    assert captured["stats"]["would_fix"] == 1
+    assert captured["stats"]["fixed"] == 0
+    assert "DRY-RUN" in captured["subject"]
 ```
 
 - [ ] **Step 2: 运行,确认失败**
@@ -1529,10 +1564,10 @@ def _log(log_dir, msg):
 
 
 def run(config_path: str = DEFAULT_CONFIG, work_root: str = DEFAULT_WORK,
-        log_dir: str = DEFAULT_LOGS) -> None:
+        log_dir: str = DEFAULT_LOGS, dry_run: bool = False) -> None:
     cfg = load_config(config_path)
     repos = discover_repos(cfg.scan_root)
-    _log(log_dir, f"发现 {len(repos)} 个 GitHub 仓库")
+    _log(log_dir, f"发现 {len(repos)} 个 GitHub 仓库" + ("(dry-run)" if dry_run else ""))
 
     rows: list[ResultRow] = []
     classifications = {}
@@ -1592,6 +1627,14 @@ def run(config_path: str = DEFAULT_CONFIG, work_root: str = DEFAULT_WORK,
     branch_of: dict[int, str] = {}
     for p in planned:
         issue = issue_lookup.get((p.repo.name, p.item.number))
+        if dry_run:
+            # dry-run:不改代码、不 push、不提 PR、不打标签,只记录"本会修复"。
+            row = ResultRow(p.repo.name, p.item.number,
+                            issue.title if issue else "", "would_fix",
+                            f"理由:{p.item.reason}")
+            rows.append(row)
+            _log(log_dir, f"{p.repo.name}#{p.item.number} -> would_fix (dry-run)")
+            continue
         try:
             row = fix_issue(p.repo, p.item, work_root, branch_of,
                             cfg.fix_timeout_seconds, issue=issue)
@@ -1606,13 +1649,16 @@ def run(config_path: str = DEFAULT_CONFIG, work_root: str = DEFAULT_WORK,
         "repos": len(repos),
         "issues": total_open,
         "fixed": sum(1 for r in rows if r.status == "fixed"),
+        "would_fix": sum(1 for r in rows if r.status == "would_fix"),
         "skipped": sum(1 for r in rows if r.status == "skipped"),
         "failed": sum(1 for r in rows if r.status == "failed"),
         "deferred": sum(1 for r in rows if r.status == "deferred"),
     }
     html = build_html(stats, rows)
-    subject = (f"[auto-pr] {datetime.date.today().isoformat()} "
-               f"修复 {stats['fixed']} / 跳过 {stats['skipped']} / 失败 {stats['failed']}")
+    prefix = "[auto-pr][DRY-RUN] " if dry_run else "[auto-pr] "
+    action = f"将修复 {stats['would_fix']}" if dry_run else f"修复 {stats['fixed']}"
+    subject = (f"{prefix}{datetime.date.today().isoformat()} "
+               f"{action} / 跳过 {stats['skipped']} / 失败 {stats['failed']}")
     send_email(cfg, subject, html)
     _log(log_dir, f"完成: {stats}")
 ```
@@ -1620,10 +1666,12 @@ def run(config_path: str = DEFAULT_CONFIG, work_root: str = DEFAULT_WORK,
 `run.py`:
 ```python
 #!/usr/bin/env python3
+import sys
 from auto_pr.orchestrator import run
 
 if __name__ == "__main__":
-    run()
+    dry_run = "--dry-run" in sys.argv[1:]
+    run(dry_run=dry_run)
 ```
 
 - [ ] **Step 4: 运行全部测试,确认通过**
@@ -1685,9 +1733,14 @@ python3 run.py >> "$LOG_DIR/cron-$(date +%F).log" 2>&1
 2. 填写 SMTP(Gmail 需用 app password)与收件人
 3. `chmod 600 config.toml`
 
-## 首次手动试跑
+## 首次手动试跑(先 dry-run!)
+先用 dry-run:照常发现仓库、拉 issue、跑分类,但**不改代码、不 push、不提 PR、不打标签**,只把"本会修哪些 / 跳过哪些"汇总成邮件给你确认。
 ```bash
 cd ~/code/auto-pr
+python3 run.py --dry-run
+```
+确认分类靠谱后,再真正跑(会真的提 PR):
+```bash
 python3 run.py
 ```
 检查收到的邮件与 logs/ 下日志。
@@ -1723,7 +1776,11 @@ git commit -m "docs: add cron wrapper and README"
 
 - [ ] **Step 5: 真实试跑(需用户先填 config.toml)**
 
-> 这一步需要真实凭据,由用户在填好 `config.toml` 后手动执行:
+> 这一步需要真实凭据,由用户在填好 `config.toml` 后手动执行。**务必先 dry-run**:
+> ```bash
+> cd ~/code/auto-pr && python3 run.py --dry-run   # 不提 PR,只发"将修复哪些"的汇总邮件
+> ```
+> 确认分类靠谱后再真正跑:
 > ```bash
 > cd ~/code/auto-pr && python3 run.py
 > ```
@@ -1747,6 +1804,7 @@ git commit -m "docs: add cron wrapper and README"
 - 配置文件 + gitignore → Task 3 + 已有 .gitignore ✅
 - 错误隔离 + 日志 → Task 10 ✅
 - cron 16:00 → Task 11 ✅
+- dry-run 安全试跑(不提 PR,仅汇总将修复哪些)→ Task 10(`dry_run` 参数 + would_fix 状态)+ Task 9(状态标签/总览)+ run.py `--dry-run` ✅
 - 自身测试 → 各 Task 单测 ✅
 
 **Placeholder scan:** 无 TODO/TBD;每个代码步骤含完整代码。Task 8 用 `item.reason` 占位已在 Task 10 Step 3a 明确补成真实 title/body,并说明原因。
