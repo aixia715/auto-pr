@@ -1,6 +1,8 @@
 import datetime
+import html
 import json
 import urllib.request
+import urllib.error
 from collections import defaultdict
 from auto_pr.config import Config
 from auto_pr.models import ResultRow
@@ -15,11 +17,17 @@ _STATUS_LABEL = {
 }
 
 
-def build_rich_message(stats: dict, rows: list[ResultRow], dry_run: bool = False) -> dict:
-    """构造 sendRichMessage 的富内容 payload(基本块:标题/段落/表格)。
+def _esc(text: str) -> str:
+    """转义为 Telegram 富 HTML 安全文本(& < > " '),避免内容被当成标签。"""
+    return html.escape(text or "", quote=True)
 
-    返回结构是本项目自洽的内部表示;sendRichMessage 的确切字段名以真实 API 验证为准,
-    一切富消息结构都集中在本函数,变动只需改这里。"""
+
+def build_rich_message(stats: dict, rows: list[ResultRow], dry_run: bool = False) -> dict:
+    """构造 sendRichMessage 的 InputRichMessage(Bot API 10.1)。
+
+    InputRichMessage 只接受 `html`(或 `markdown`)字符串字段;富排版(标题/段落/
+    表格/链接)用受支持的富 HTML 标签表达。所有富消息结构都集中在本函数,
+    schema 变动只需改这里与 send_telegram 的 body 字段名。"""
     prefix = "[DRY-RUN] " if dry_run else ""
     title = f"{prefix}auto-pr 每日汇总 · {datetime.date.today().isoformat()}"
 
@@ -36,28 +44,26 @@ def build_rich_message(stats: dict, rows: list[ResultRow], dry_run: bool = False
     for r in rows:
         by_repo[r.repo].append(r)
 
-    table_rows = []
+    header = "".join(f"<th>{h}</th>" for h in ("仓库", "Issue", "状态", "备注"))
+    body_rows = []
     for repo in sorted(by_repo):
         for r in by_repo[repo]:
             label = _STATUS_LABEL.get(r.status, r.status)
             if r.pr_url:
-                note_cell = {"text": r.pr_url, "url": r.pr_url}
+                note = f'<a href="{_esc(r.pr_url)}">{_esc(r.pr_url)}</a>'
             else:
-                note_cell = {"text": r.note or ""}
-            table_rows.append([
-                {"text": r.repo},
-                {"text": f"#{r.number} {r.title}"},
-                {"text": label},
-                note_cell,
-            ])
+                note = _esc(r.note or "")
+            cells = (
+                f"<td>{_esc(r.repo)}</td>"
+                f"<td>#{r.number} {_esc(r.title)}</td>"
+                f"<td>{_esc(label)}</td>"
+                f"<td>{note}</td>"
+            )
+            body_rows.append(f"<tr>{cells}</tr>")
 
-    return {
-        "blocks": [
-            {"type": "section_heading", "text": title},
-            {"type": "paragraph", "text": overview},
-            {"type": "table", "header": ["仓库", "Issue", "状态", "备注"], "rows": table_rows},
-        ]
-    }
+    table = f"<table bordered striped><tr>{header}</tr>{''.join(body_rows)}</table>"
+    html_content = f"<h3>{_esc(title)}</h3><p>{_esc(overview)}</p>{table}"
+    return {"html": html_content}
 
 
 _API_URL = "https://api.telegram.org/bot{token}/sendRichMessage"
@@ -68,14 +74,24 @@ def _post(url: str, payload_bytes: bytes, timeout: int = 30) -> dict:
         url, data=payload_bytes,
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        # Telegram 把真正的失败原因放在响应 body 的 description 里;不读就只剩
+        # "HTTP Error 400: Bad Request",排查无从下手。
+        detail = e.read().decode(errors="replace")
+        try:
+            desc = json.loads(detail).get("description") or detail
+        except json.JSONDecodeError:
+            desc = detail
+        raise RuntimeError(f"Telegram HTTP {e.code}: {desc}") from e
 
 
 def send_telegram(config: Config, stats: dict, rows: list[ResultRow],
                   dry_run: bool = False) -> None:
-    content = build_rich_message(stats, rows, dry_run)
-    body = {"chat_id": config.telegram_chat_id, "content": content}
+    rich_message = build_rich_message(stats, rows, dry_run)
+    body = {"chat_id": config.telegram_chat_id, "rich_message": rich_message}
     url = _API_URL.format(token=config.telegram_bot_token)
     result = _post(url, json.dumps(body).encode("utf-8"))
     if not result.get("ok"):

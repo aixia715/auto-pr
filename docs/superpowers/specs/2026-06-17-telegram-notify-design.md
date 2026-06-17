@@ -17,16 +17,19 @@
 
 ### 已确认的关键决定
 
-- **消息形态**:用 Telegram **Rich Messages**(Bot API 10.1,2026-06-11 发布)的 `sendRichMessage`,把汇总渲染成一张**表格**(`RichBlockTable`),对应邮件里那张表。只用基本块元素,不嵌套、不花哨。
+- **消息形态**:用 Telegram **Rich Messages**(Bot API 10.1,2026-06-11 发布)的 `sendRichMessage`,把汇总渲染成一张**表格**(富 HTML `<table>`),对应邮件里那张表。只用基本标签(标题/段落/表格/链接),不嵌套媒体、不花哨。
 - **不做 HTML 回退**:富消息调用失败时只记日志、不降级。兜底依靠"两渠道独立 + 邮件通常仍在 + 失败有日志"。
 - **不引第三方库**:用 stdlib `urllib.request` 直接打 Telegram HTTP API(与项目此前选 `smtplib` 而非 msmtp 同思路)。
 
-### 新 API 的不确定性(必须正视)
+### 新 API 的 schema(实现期已核实)
 
-Rich Messages 是发布仅数日的新接口,尚无成熟 SDK,确切 JSON schema 在写文档时无法完全核实。应对:
+Rich Messages 是发布仅数日的新接口,写设计时确切 JSON schema 无法离线核实;实现期对照官网文档 + 真实发送验证后**已确认**,要点如下:
 
-- 富消息的**确切 payload 构造完全隔离在 `build_rich_message` 一个纯函数里**,便于日后 schema 变动时只改一处。
-- 实现阶段包含一个**真实发送验证步骤**(用真实 bot token 发一条,对照官网/实际渲染确认结构正确)。单元测试只断言"我们构造的结构符合预期",不连真实 API。
+- `sendRichMessage` 请求体:`{"chat_id": ..., "rich_message": InputRichMessage}`(富内容字段名是 **`rich_message`**,不是 `content`)。
+- `InputRichMessage` **只接受 `html`(或 `markdown`)字符串字段**——富排版不是结构化 block 数组,而是一段**富 HTML**。`RichBlockTable`/`RichBlockParagraph` 等类型是接收方解析后的表示,发送时不用。
+- 富 HTML 支持 `<h1>`–`<h6>`、`<p>`、`<table bordered striped>`(含 `<th>/<td>`、`align`、`<caption>`)、`<a href>` 链接、`<b>`/`<i>`/`<code>` 等;命名实体只支持少数几个,务必转义 `& < > "`。
+- 富消息的**确切 payload 构造完全隔离在 `build_rich_message` 一个纯函数里**,日后 schema 变动只改这里 + `send_telegram` 的 body 字段名。
+- 单元测试只断言"我们构造的 HTML/结构符合预期",不连真实 API;另有一次性**真实发送验证**(用真实 bot token 发一条确认渲染)。
 
 ## 2. 现状(被修改的部分)
 
@@ -41,28 +44,28 @@ Rich Messages 是发布仅数日的新接口,尚无成熟 SDK,确切 JSON schema
 
 与 `email_report.py` 对称,职责单一。
 
-**`build_rich_message(stats, rows, dry_run=False) -> dict`** — 纯函数,返回 `sendRichMessage` 请求体里的富内容对象(即将随 `chat_id` 一起 POST 的 payload 的 `content` 部分;确切字段名以实现期核实为准,结构集中在此函数)。组成(仅基本块):
+**`build_rich_message(stats, rows, dry_run=False) -> dict`** — 纯函数,返回 `InputRichMessage`,即 `{"html": <富 HTML 字符串>}`(随 `chat_id` 一起 POST 时放进 `rich_message` 字段;富排版结构集中在此函数)。HTML 由三部分拼成(所有动态文本经 `_esc` 转义):
 
-1. **标题块**(section heading):`auto-pr 每日汇总 · <日期>`,`dry_run=True` 时前缀 `[DRY-RUN] `。
-2. **总览段落**(paragraph):`扫描 N 个仓库 · 共 X issue · 修复 Y · (dry-run 将修复 D ·) 跳过 Z · 失败 W · 未处理 U`。
-3. **表格块**(`RichBlockTable`):表头 `仓库 | Issue | 状态 | 备注`;每个 `ResultRow` 一行:
+1. **标题**(`<h3>`):`auto-pr 每日汇总 · <日期>`,`dry_run=True` 时前缀 `[DRY-RUN] `。
+2. **总览段落**(`<p>`):`扫描 N 个仓库 · 共 X issue · 修复 Y · (dry-run 将修复 D ·) 跳过 Z · 失败 W · 未处理 U`。
+3. **表格**(`<table bordered striped>`):表头 `仓库 | Issue | 状态 | 备注`;每个 `ResultRow` 一行:
    - 仓库:`row.repo`
    - Issue:`#<number> <title>`
    - 状态:emoji 文案(复用与邮件一致的映射:✅已修并提PR / 🔍将会修复(dry-run) / ⏭️跳过 / ❌修复失败 / ⏸️本次未处理)
    - 备注:修好的 → PR 链接(`row.pr_url`,做成富文本链接);否则 → `row.note`
    - 行按仓库名排序、同仓库内保持 rows 顺序(与邮件一致)。
 
-   单元格内文本做必要转义;PR 链接用富消息的链接表示。表格行数即 rows 数(上限很小:≤9 修复 + 跳过/未处理,不会触及消息体量上限)。
+   单元格内文本经 `_esc`(HTML 转义)防注入;PR 链接渲染成 `<a href="...">...</a>`。表格行数即 rows 数(上限很小:≤9 修复 + 跳过/未处理,不会触及消息体量上限)。
 
 **`send_telegram(config, stats, rows, dry_run=False) -> None`** — 副作用函数:
 
-1. `content = build_rich_message(stats, rows, dry_run)`。
-2. 组装请求体:`{"chat_id": config.telegram_chat_id, <富内容字段>: content}`。
+1. `rich_message = build_rich_message(stats, rows, dry_run)`。
+2. 组装请求体:`{"chat_id": config.telegram_chat_id, "rich_message": rich_message}`。
 3. POST 到 `https://api.telegram.org/bot{config.telegram_bot_token}/sendRichMessage`(`urllib.request`,`Content-Type: application/json`,设超时,如 30s)。
-4. 解析返回 JSON,`ok` 非真或 HTTP 非 2xx → 抛 `RuntimeError`(含 Telegram 返回的 `description`)。
+4. 解析返回 JSON,`ok` 非真 → 抛 `RuntimeError`(含 Telegram 返回的 `description`)。
 5. 不做任何回退。
 
-> 传输层抽一个内部函数 `_post(url, payload_bytes, timeout) -> dict`,测试时 monkeypatch 它(而非真打网络),以隔离副作用。
+> 传输层抽一个内部函数 `_post(url, payload_bytes, timeout) -> dict`,测试时 monkeypatch 它(而非真打网络),以隔离副作用。`_post` 捕获 `HTTPError` 并读取响应 body,把 Telegram 的 `description` 抛进 `RuntimeError`——否则非 2xx 只剩 "HTTP Error 400: Bad Request",真因被吞。
 
 ### 3.2 `config.py` 调整
 
@@ -112,8 +115,8 @@ if cfg.telegram_enabled:
 
 ## 6. 测试策略
 
-- **`build_rich_message`**(纯函数):断言标题(含 dry-run 标记)、总览数字、每个 issue 行(仓库/`#号 标题`/状态文案/备注)、修复行的 PR 链接、行排序;结构(块类型/表头)符合预期。
-- **`send_telegram`**:monkeypatch 传输层 `_post`,断言:URL 含正确 token、请求体含 `chat_id` 与富内容、`ok:true` 正常返回、`ok:false`/HTTP 错误时抛 `RuntimeError`。不连真实网络。
+- **`build_rich_message`**(纯函数):断言返回 `{"html": ...}`、标题(含 dry-run 标记)、总览数字、每个 issue 行(仓库/`#号 标题`/状态文案/备注)、修复行渲染成 `<a href>`、表头 `<th>` 齐全;另测含尖括号/`&`/引号的文本被正确 HTML 转义(不注入标签)。
+- **`send_telegram`**:monkeypatch 传输层 `_post`,断言:URL 含正确 token、请求体含 `chat_id` 与 `rich_message.html`、`ok:true` 正常返回、`ok:false` 时抛 `RuntimeError`;另测 `_post` 在 `HTTPError` 时把响应 body 的 `description` 抛进异常。不连真实网络。
 - **`config`**:新增用例——只填 TG(`telegram_enabled` 真、`email_enabled` 假、不报错)、只填邮件(现状)、两个都填(都为真)、都没填(抛 `ValueError`)。
 - **`orchestrator`**:两渠道都开 → 两个 send 都被调用;只开一个 → 只调一个;TG 发送抛异常 → 被捕获、邮件仍发、run 正常结束。
 - 全部沿用现有 monkeypatch 风格;不触网络、不发真实消息。

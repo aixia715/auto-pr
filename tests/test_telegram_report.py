@@ -1,13 +1,11 @@
 import json
+import urllib.error
+import io
 import pytest
 import auto_pr.telegram_report as tg
 from auto_pr.telegram_report import build_rich_message
 from auto_pr.config import Config
 from auto_pr.models import ResultRow
-
-
-def _blocks(payload):
-    return payload["blocks"]
 
 
 def test_build_rich_message_structure_and_content():
@@ -19,40 +17,53 @@ def test_build_rich_message_structure_and_content():
     stats = {"repos": 2, "issues": 3, "fixed": 1, "would_fix": 0,
              "skipped": 1, "failed": 1, "deferred": 0}
     payload = build_rich_message(stats, rows)
-    blocks = _blocks(payload)
-    types = [b["type"] for b in blocks]
-    assert types == ["section_heading", "paragraph", "table"]
+    # InputRichMessage: 必须且只能用 html(或 markdown)字段
+    assert set(payload) == {"html"}
+    html = payload["html"]
 
-    heading = blocks[0]["text"]
-    assert "auto-pr 每日汇总" in heading
-    assert not heading.startswith("[DRY-RUN]")
+    assert "<h3>" in html and "auto-pr 每日汇总" in html
+    assert "[DRY-RUN]" not in html
 
-    overview = blocks[1]["text"]
-    assert "扫描 2" in overview
-    assert "修复 1" in overview
-    assert "失败 1" in overview
+    assert "<p>" in html
+    assert "扫描 2" in html
+    assert "修复 1" in html
+    assert "失败 1" in html
 
-    table = blocks[2]
-    assert table["header"] == ["仓库", "Issue", "状态", "备注"]
-    cells = [[c.get("text") for c in r] for r in table["rows"]]
-    assert cells[0][0] == "reflow" and cells[0][1] == "#12 Fix crash"
-    assert "已修并提 PR" in cells[0][2]
-    assert cells[2][0] == "speed"
-    note_cell = table["rows"][0][3]
-    assert note_cell["url"] == "http://pr/1"
-    assert table["rows"][1][3].get("url") is None
-    assert table["rows"][1][3]["text"] == "需明确:指哪个指标"
+    # 表格 + 表头
+    assert "<table" in html
+    for h in ("仓库", "Issue", "状态", "备注"):
+        assert f"<th>{h}</th>" in html
+    # 行内容
+    assert "<td>reflow</td>" in html
+    assert "#12 Fix crash" in html
+    assert "已修并提 PR" in html
+    assert "<td>speed</td>" in html
+    # PR 链接渲染成 <a href>
+    assert '<a href="http://pr/1">http://pr/1</a>' in html
+    # 无 PR 的行备注是纯文本
+    assert "需明确:指哪个指标" in html
+
+
+def test_build_rich_message_escapes_html():
+    rows = [ResultRow("re<po", 1, "a & b <x>", "skipped", '说"明" <tag>', None)]
+    stats = {"repos": 1, "issues": 1, "fixed": 0, "would_fix": 0,
+             "skipped": 1, "failed": 0, "deferred": 0}
+    html = build_rich_message(stats, rows)["html"]
+    # 原始尖括号/&/引号必须被转义,不能注入标签
+    assert "re&lt;po" in html
+    assert "a &amp; b &lt;x&gt;" in html
+    assert "<x>" not in html
+    assert "<tag>" not in html
 
 
 def test_build_rich_message_dry_run_marks_heading():
     stats = {"repos": 1, "issues": 1, "fixed": 0, "would_fix": 1,
              "skipped": 0, "failed": 0, "deferred": 0}
     rows = [ResultRow("reflow", 12, "Fix crash", "would_fix", "理由:clear", None)]
-    payload = build_rich_message(stats, rows, dry_run=True)
-    blocks = payload["blocks"]
-    assert blocks[0]["text"].startswith("[DRY-RUN]")
-    assert "将修复(dry-run) 1" in blocks[1]["text"]
-    assert "将会修复" in blocks[2]["rows"][0][2]["text"]
+    html = build_rich_message(stats, rows, dry_run=True)["html"]
+    assert "[DRY-RUN]" in html
+    assert "将修复(dry-run) 1" in html
+    assert "将会修复" in html
 
 
 def _tg_config():
@@ -80,8 +91,10 @@ def test_send_telegram_posts_to_api(monkeypatch):
     tg.send_telegram(_tg_config(), _STATS, _ROWS)
     assert captured["url"] == "https://api.telegram.org/botTOK/sendRichMessage"
     assert captured["body"]["chat_id"] == "999"
-    assert "content" in captured["body"]
-    assert captured["body"]["content"]["blocks"][0]["type"] == "section_heading"
+    # 真实参数名是 rich_message,内容是 InputRichMessage({"html": ...})
+    assert "rich_message" in captured["body"]
+    assert "html" in captured["body"]["rich_message"]
+    assert "<table" in captured["body"]["rich_message"]["html"]
 
 
 def test_send_telegram_raises_on_not_ok(monkeypatch):
@@ -91,3 +104,17 @@ def test_send_telegram_raises_on_not_ok(monkeypatch):
     monkeypatch.setattr(tg, "_post", fake_post)
     with pytest.raises(RuntimeError, match="chat not found"):
         tg.send_telegram(_tg_config(), _STATS, _ROWS)
+
+
+def test_post_surfaces_http_error_body(monkeypatch):
+    """非 2xx 时应把 Telegram 返回 body 里的 description 带进异常,而非吞掉。"""
+    body = b'{"ok":false,"error_code":400,"description":"Bad Request: rich message must be non-empty"}'
+    err = urllib.error.HTTPError(
+        url="u", code=400, msg="Bad Request", hdrs=None, fp=io.BytesIO(body))
+
+    def fake_urlopen(req, timeout=30):
+        raise err
+
+    monkeypatch.setattr(tg.urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(RuntimeError, match="rich message must be non-empty"):
+        tg._post("http://x", b"{}")
