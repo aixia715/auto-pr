@@ -15,8 +15,11 @@
 `/home/tong/code/auto-pr/.venv/bin/python -m pytest <args>`
 当前分支:`feat/telegram-notify`(已从 master 切出)。运行期只依赖标准库。
 
-## 新 API 的不确定性
-`sendRichMessage` 是发布数日的新接口,确切 JSON schema 无法离线核实。本计划用一个**自洽、可控的内部结构**表示富消息(`build_rich_message` 返回的 dict),单元测试锁定这个结构;真实 schema 在 Task 5 的人工验证步骤(用真实 bot 发一条)中对照确认、必要时只调整 `build_rich_message`/`send_telegram` 两处。不要在别处散布该结构。
+## 新 API 的 schema(已核实)
+`sendRichMessage` 是发布数日的新接口,起初确切 JSON schema 无法离线核实;实现期对照官网 + 真实发送已确认:
+- 请求体:`{"chat_id": ..., "rich_message": InputRichMessage}`(富内容字段名是 **`rich_message`**,不是 `content`)。
+- `InputRichMessage` **只接受 `html`(或 `markdown`)字符串**——富排版用富 HTML 标签表达(`<h1>`–`<h6>`/`<p>`/`<table bordered striped>`+`<th>/<td>`/`<a href>` 等),不是结构化 block 数组。命名实体仅支持少数几个,必须转义 `& < > "`。
+所有富消息构造集中在 `build_rich_message`(返回 `{"html": ...}`)+ `send_telegram`(body 的 `rich_message` 字段)两处;单元测试锁定生成的 HTML,Task 5 用真实 bot 发一条做端到端验证。不要在别处散布该结构。
 
 ## File Structure
 ```
@@ -241,10 +244,6 @@ from auto_pr.telegram_report import build_rich_message
 from auto_pr.models import ResultRow
 
 
-def _blocks(payload):
-    return payload["blocks"]
-
-
 def test_build_rich_message_structure_and_content():
     rows = [
         ResultRow("reflow", 12, "Fix crash", "fixed", "done", "http://pr/1"),
@@ -254,43 +253,50 @@ def test_build_rich_message_structure_and_content():
     stats = {"repos": 2, "issues": 3, "fixed": 1, "would_fix": 0,
              "skipped": 1, "failed": 1, "deferred": 0}
     payload = build_rich_message(stats, rows)
-    blocks = _blocks(payload)
-    types = [b["type"] for b in blocks]
-    assert types == ["section_heading", "paragraph", "table"]
+    # InputRichMessage: 必须且只能用 html(或 markdown)字段
+    assert set(payload) == {"html"}
+    html = payload["html"]
 
-    heading = blocks[0]["text"]
-    assert "auto-pr 每日汇总" in heading
-    assert not heading.startswith("[DRY-RUN]")
+    assert "<h3>" in html and "auto-pr 每日汇总" in html
+    assert "[DRY-RUN]" not in html
 
-    overview = blocks[1]["text"]
-    assert "扫描 2" in overview
-    assert "修复 1" in overview
-    assert "失败 1" in overview
+    assert "<p>" in html
+    assert "扫描 2" in html
+    assert "修复 1" in html
+    assert "失败 1" in html
 
-    table = blocks[2]
-    assert table["header"] == ["仓库", "Issue", "状态", "备注"]
-    # 行按仓库名排序:reflow 两行在前(#12,#7),speed 一行在后
-    cells = [[c.get("text") for c in r] for r in table["rows"]]
-    assert cells[0][0] == "reflow" and cells[0][1] == "#12 Fix crash"
-    assert "已修并提 PR" in cells[0][2]
-    assert cells[2][0] == "speed"
-    # 修复行的备注单元格带 PR 链接
-    note_cell = table["rows"][0][3]
-    assert note_cell["url"] == "http://pr/1"
-    # 跳过行的备注是 note 文本,无链接
-    assert table["rows"][1][3].get("url") is None
-    assert table["rows"][1][3]["text"] == "需明确:指哪个指标"
+    # 表格 + 表头
+    assert "<table" in html
+    for h in ("仓库", "Issue", "状态", "备注"):
+        assert f"<th>{h}</th>" in html
+    # 行内容(按仓库名排序:reflow 在前,speed 在后)
+    assert "<td>reflow</td>" in html
+    assert "#12 Fix crash" in html
+    assert "已修并提 PR" in html
+    assert "<td>speed</td>" in html
+    # 修复行备注渲染成 <a href>;无 PR 的行是纯文本
+    assert '<a href="http://pr/1">http://pr/1</a>' in html
+    assert "需明确:指哪个指标" in html
+
+
+def test_build_rich_message_escapes_html():
+    rows = [ResultRow("re<po", 1, "a & b <x>", "skipped", '说"明" <tag>', None)]
+    stats = {"repos": 1, "issues": 1, "fixed": 0, "would_fix": 0,
+             "skipped": 1, "failed": 0, "deferred": 0}
+    html = build_rich_message(stats, rows)["html"]
+    assert "re&lt;po" in html
+    assert "a &amp; b &lt;x&gt;" in html
+    assert "<x>" not in html and "<tag>" not in html
 
 
 def test_build_rich_message_dry_run_marks_heading():
     stats = {"repos": 1, "issues": 1, "fixed": 0, "would_fix": 1,
              "skipped": 0, "failed": 0, "deferred": 0}
     rows = [ResultRow("reflow", 12, "Fix crash", "would_fix", "理由:clear", None)]
-    payload = build_rich_message(stats, rows, dry_run=True)
-    blocks = payload["blocks"]
-    assert blocks[0]["text"].startswith("[DRY-RUN]")
-    assert "将修复(dry-run) 1" in blocks[1]["text"]
-    assert "将会修复" in blocks[2]["rows"][0][2]["text"]  # would_fix 状态文案
+    html = build_rich_message(stats, rows, dry_run=True)["html"]
+    assert "[DRY-RUN]" in html
+    assert "将修复(dry-run) 1" in html
+    assert "将会修复" in html  # would_fix 状态文案
 ```
 
 - [ ] **Step 2: 运行测试,确认失败**
@@ -302,8 +308,10 @@ Expected: FAIL(ModuleNotFoundError: No module named 'auto_pr.telegram_report')�
 
 ```python
 import datetime
+import html
 import json
 import urllib.request
+import urllib.error
 from collections import defaultdict
 from auto_pr.config import Config
 from auto_pr.models import ResultRow
@@ -318,11 +326,17 @@ _STATUS_LABEL = {
 }
 
 
-def build_rich_message(stats: dict, rows: list[ResultRow], dry_run: bool = False) -> dict:
-    """构造 sendRichMessage 的富内容 payload(基本块:标题/段落/表格)。
+def _esc(text: str) -> str:
+    """转义为 Telegram 富 HTML 安全文本(& < > " '),避免内容被当成标签。"""
+    return html.escape(text or "", quote=True)
 
-    返回结构是本项目自洽的内部表示;sendRichMessage 的确切字段名以真实 API 验证为准,
-    一切富消息结构都集中在本函数,变动只需改这里。"""
+
+def build_rich_message(stats: dict, rows: list[ResultRow], dry_run: bool = False) -> dict:
+    """构造 sendRichMessage 的 InputRichMessage(Bot API 10.1)。
+
+    InputRichMessage 只接受 `html`(或 `markdown`)字符串字段;富排版(标题/段落/
+    表格/链接)用受支持的富 HTML 标签表达。所有富消息结构都集中在本函数,
+    schema 变动只需改这里与 send_telegram 的 body 字段名。"""
     prefix = "[DRY-RUN] " if dry_run else ""
     title = f"{prefix}auto-pr 每日汇总 · {datetime.date.today().isoformat()}"
 
@@ -339,34 +353,32 @@ def build_rich_message(stats: dict, rows: list[ResultRow], dry_run: bool = False
     for r in rows:
         by_repo[r.repo].append(r)
 
-    table_rows = []
+    header = "".join(f"<th>{h}</th>" for h in ("仓库", "Issue", "状态", "备注"))
+    body_rows = []
     for repo in sorted(by_repo):
         for r in by_repo[repo]:
             label = _STATUS_LABEL.get(r.status, r.status)
             if r.pr_url:
-                note_cell = {"text": r.pr_url, "url": r.pr_url}
+                note = f'<a href="{_esc(r.pr_url)}">{_esc(r.pr_url)}</a>'
             else:
-                note_cell = {"text": r.note or ""}
-            table_rows.append([
-                {"text": r.repo},
-                {"text": f"#{r.number} {r.title}"},
-                {"text": label},
-                note_cell,
-            ])
+                note = _esc(r.note or "")
+            cells = (
+                f"<td>{_esc(r.repo)}</td>"
+                f"<td>#{r.number} {_esc(r.title)}</td>"
+                f"<td>{_esc(label)}</td>"
+                f"<td>{note}</td>"
+            )
+            body_rows.append(f"<tr>{cells}</tr>")
 
-    return {
-        "blocks": [
-            {"type": "section_heading", "text": title},
-            {"type": "paragraph", "text": overview},
-            {"type": "table", "header": ["仓库", "Issue", "状态", "备注"], "rows": table_rows},
-        ]
-    }
+    table = f"<table bordered striped><tr>{header}</tr>{''.join(body_rows)}</table>"
+    html_content = f"<h3>{_esc(title)}</h3><p>{_esc(overview)}</p>{table}"
+    return {"html": html_content}
 ```
 
 - [ ] **Step 4: 运行测试,确认通过**
 
 Run: `/home/tong/code/auto-pr/.venv/bin/python -m pytest tests/test_telegram_report.py -q`
-Expected: PASS(2 passed)。再跑全量确认无回归。
+Expected: PASS(3 passed)。再跑全量确认无回归。
 
 - [ ] **Step 5: Commit**
 
@@ -389,6 +401,8 @@ git commit -m "feat: add build_rich_message for telegram summary table"
 在文件最上方的 import 区改为:
 ```python
 import json
+import io
+import urllib.error
 import pytest
 import auto_pr.telegram_report as tg
 from auto_pr.telegram_report import build_rich_message
@@ -423,8 +437,10 @@ def test_send_telegram_posts_to_api(monkeypatch):
     tg.send_telegram(_tg_config(), _STATS, _ROWS)
     assert captured["url"] == "https://api.telegram.org/botTOK/sendRichMessage"
     assert captured["body"]["chat_id"] == "999"
-    assert "content" in captured["body"]
-    assert captured["body"]["content"]["blocks"][0]["type"] == "section_heading"
+    # 真实参数名是 rich_message,内容是 InputRichMessage({"html": ...})
+    assert "rich_message" in captured["body"]
+    assert "html" in captured["body"]["rich_message"]
+    assert "<table" in captured["body"]["rich_message"]["html"]
 
 
 def test_send_telegram_raises_on_not_ok(monkeypatch):
@@ -434,6 +450,20 @@ def test_send_telegram_raises_on_not_ok(monkeypatch):
     monkeypatch.setattr(tg, "_post", fake_post)
     with pytest.raises(RuntimeError, match="chat not found"):
         tg.send_telegram(_tg_config(), _STATS, _ROWS)
+
+
+def test_post_surfaces_http_error_body(monkeypatch):
+    """非 2xx 时应把 Telegram 返回 body 里的 description 带进异常,而非吞掉。"""
+    body = b'{"ok":false,"error_code":400,"description":"Bad Request: rich message must be non-empty"}'
+    err = urllib.error.HTTPError(
+        url="u", code=400, msg="Bad Request", hdrs=None, fp=io.BytesIO(body))
+
+    def fake_urlopen(req, timeout=30):
+        raise err
+
+    monkeypatch.setattr(tg.urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(RuntimeError, match="rich message must be non-empty"):
+        tg._post("http://x", b"{}")
 ```
 
 - [ ] **Step 2: 运行测试,确认失败**
@@ -441,7 +471,7 @@ def test_send_telegram_raises_on_not_ok(monkeypatch):
 Run: `/home/tong/code/auto-pr/.venv/bin/python -m pytest tests/test_telegram_report.py -q`
 Expected: FAIL(`AttributeError: module ... has no attribute '_post'` / `send_telegram`)。
 
-- [ ] **Step 3: 在 `auto_pr/telegram_report.py` 末尾追加** `_post` 与 `send_telegram`(模块顶部 import 已含 `json`、`urllib.request`、`Config`):
+- [ ] **Step 3: 在 `auto_pr/telegram_report.py` 末尾追加** `_post` 与 `send_telegram`(模块顶部 import 已含 `json`、`urllib.request`、`urllib.error`、`Config`):
 
 ```python
 _API_URL = "https://api.telegram.org/bot{token}/sendRichMessage"
@@ -452,14 +482,24 @@ def _post(url: str, payload_bytes: bytes, timeout: int = 30) -> dict:
         url, data=payload_bytes,
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        # Telegram 把真正的失败原因放在响应 body 的 description 里;不读就只剩
+        # "HTTP Error 400: Bad Request",排查无从下手。
+        detail = e.read().decode(errors="replace")
+        try:
+            desc = json.loads(detail).get("description") or detail
+        except json.JSONDecodeError:
+            desc = detail
+        raise RuntimeError(f"Telegram HTTP {e.code}: {desc}") from e
 
 
 def send_telegram(config: Config, stats: dict, rows: list[ResultRow],
                   dry_run: bool = False) -> None:
-    content = build_rich_message(stats, rows, dry_run)
-    body = {"chat_id": config.telegram_chat_id, "content": content}
+    rich_message = build_rich_message(stats, rows, dry_run)
+    body = {"chat_id": config.telegram_chat_id, "rich_message": rich_message}
     url = _API_URL.format(token=config.telegram_bot_token)
     result = _post(url, json.dumps(body).encode("utf-8"))
     if not result.get("ok"):
@@ -687,7 +727,7 @@ git commit -m "docs: document telegram config and dry-run verification"
 > cd ~/code/auto-pr && python3 run.py --dry-run
 > ```
 > 验证:Telegram 收到一条富文本消息,标题带 `[DRY-RUN]`,表格列为 `仓库/Issue/状态/备注`,修复行的备注是可点的 PR 链接。
-> **若 Telegram 端表格未正确渲染或 API 返回错误**:对照官网 `sendRichMessage` 文档调整 `auto_pr/telegram_report.py` 里 `build_rich_message` 返回结构与 `send_telegram` 的 `body` 字段名(全部集中在这两处),改完重跑单测 + 再次 `--dry-run`。确认无误后即可正常使用(cron 已会自动带上 Telegram 渠道)。
+> **实现期已核实并修正**:首次发送报 `400 rich message must be non-empty`,排查确认真实 schema 是 `rich_message: {"html": ...}`(非 `content.blocks`),已据此改正 `build_rich_message`/`send_telegram`/`_post` 三处并真实发送验证 `ok=true`。若日后 API 再变,仍只需调这两处函数。
 
 ---
 
@@ -695,16 +735,16 @@ git commit -m "docs: document telegram config and dry-run verification"
 
 **Spec coverage:**
 - 两渠道独立、按配置开关 → Task 1(`email_enabled`/`telegram_enabled`)+ Task 4(分发)✅
-- `sendRichMessage` 富文本表格、只用基本块 → Task 2(heading/paragraph/table)✅
+- `sendRichMessage` 富文本表格、只用基本标签 → Task 2(富 HTML `<h3>`/`<p>`/`<table>`)✅
 - stdlib urllib、不引第三方库 → Task 3 ✅
 - 不做 HTML 回退 → Task 3/4(失败仅抛错+日志)✅
 - config `[telegram]` 段 + 校验改"至少一个渠道" → Task 1 + Task 5(模板)✅
 - orchestrator 渠道级 try/except 隔离 → Task 4 ✅
 - dry-run 反映到 TG(标题/总览/状态)→ Task 2 + Task 4 传 `dry_run` ✅
-- 富消息结构隔离在 build_rich_message + 实现期真实验证 → Task 2 注释 + Task 5 Step 5 ✅
+- 富消息结构隔离在 build_rich_message(返回 `{"html": ...}`)+ 实现期真实验证已确认 schema → Task 2 注释 + Task 5 Step 5 ✅
 - 测试:build_rich_message / send_telegram / config / orchestrator → Task 2/3/1/4 ✅
 - README + 模板 → Task 5 ✅
 
-**Placeholder scan:** 无 TODO/TBD;每个代码步骤含完整代码;Task 5 Step 5 的"对照官网调整"是有意的真实验证流程(已限定到具体两处函数),非占位。
+**Placeholder scan:** 无 TODO/TBD;每个代码步骤含完整代码;Task 5 Step 5 的真实发送验证已执行并据实修正 schema(限定到 `build_rich_message`/`send_telegram`/`_post`),非占位。
 
-**Type consistency:** `send_telegram(config, stats, rows, dry_run=False)`、`build_rich_message(stats, rows, dry_run=False)`、`_post(url, payload_bytes, timeout=30)`、`Config(... telegram_bot_token, telegram_chat_id)`、`email_enabled`/`telegram_enabled` 属性,在各 Task 与测试中一致。orchestrator 导入 `send_telegram`,测试 monkeypatch `orch.send_telegram`/`orch.send_email` 一致。富消息内部结构 `{"blocks":[{"type":...}], table{"header","rows"}, cell{"text","url?"}}` 在 Task 2 定义、Task 3 测试断言一致。
+**Type consistency:** `send_telegram(config, stats, rows, dry_run=False)`、`build_rich_message(stats, rows, dry_run=False)`、`_post(url, payload_bytes, timeout=30)`、`Config(... telegram_bot_token, telegram_chat_id)`、`email_enabled`/`telegram_enabled` 属性,在各 Task 与测试中一致。orchestrator 导入 `send_telegram`,测试 monkeypatch `orch.send_telegram`/`orch.send_email` 一致。富消息载体 `build_rich_message` 返回 `{"html": <富 HTML>}`、`send_telegram` 放进 body 的 `rich_message` 字段,在 Task 2 定义、Task 3 测试断言一致。
