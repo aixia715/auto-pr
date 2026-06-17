@@ -58,3 +58,25 @@ def build_rich_message(stats: dict, rows: list[ResultRow], dry_run: bool = False
             {"type": "table", "header": ["仓库", "Issue", "状态", "备注"], "rows": table_rows},
         ]
     }
+
+
+_API_URL = "https://api.telegram.org/bot{token}/sendRichMessage"
+
+
+def _post(url: str, payload_bytes: bytes, timeout: int = 30) -> dict:
+    req = urllib.request.Request(
+        url, data=payload_bytes,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
+
+
+def send_telegram(config: Config, stats: dict, rows: list[ResultRow],
+                  dry_run: bool = False) -> None:
+    content = build_rich_message(stats, rows, dry_run)
+    body = {"chat_id": config.telegram_chat_id, "content": content}
+    url = _API_URL.format(token=config.telegram_bot_token)
+    result = _post(url, json.dumps(body).encode("utf-8"))
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram 发送失败: {result.get('description')}")
