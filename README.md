@@ -13,6 +13,14 @@
 2. 填写 SMTP(Gmail 需用 app password)与收件人
 3. `chmod 600 config.toml`
 
+### Telegram 通知(可选,与邮件并列)
+1. 找 [@BotFather](https://t.me/BotFather) 发 `/newbot` 创建 bot,拿到 `bot_token`。
+2. 给 bot 发一条消息,然后访问 `https://api.telegram.org/bot<token>/getUpdates` 取 `chat.id` 作为 `chat_id`(群聊把 bot 拉进群后同理)。
+3. 在 `config.toml` 的 `[telegram]` 填 `bot_token` 与 `chat_id`。
+4. SMTP 与 Telegram 至少填一个;两个都填则两个渠道都发,互不影响。
+
+> Telegram 用 Bot API 10.1 的 `sendRichMessage`(富文本表格)。这是较新的接口,首次启用请先用 `--dry-run` 跑一次确认渲染正常(见下)。
+
 ## 首次手动试跑(先 dry-run!)
 先用 dry-run:照常发现仓库、拉 issue、跑分类,但**不改代码、不 push、不提 PR、不打标签**,只把"本会修哪些 / 跳过哪些"汇总成邮件给你确认。
 ```bash

@@ -1,5 +1,6 @@
 # 复制为 config.toml 并填写;config.toml 已被 .gitignore 忽略。
 # chmod 600 config.toml 以保护密钥。
+# 通知渠道:SMTP 与 Telegram 至少配置一个(两个都填则都发)。
 [smtp]
 host = ""          # 如 smtp.gmail.com
 port = 587
@@ -7,6 +8,10 @@ user = ""          # 发件邮箱
 password = ""      # app password(不是登录密码)
 from = ""          # 留空则用 user
 to = ""            # 收件人邮箱
+
+[telegram]
+bot_token = ""     # @BotFather 申请的 bot token,留空则不发 Telegram
+chat_id = ""       # 接收通知的 chat id(个人或群),留空则不发 Telegram
 
 [run]
 scan_root = "~/code"
