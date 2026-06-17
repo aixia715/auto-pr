@@ -8,6 +8,7 @@ from auto_pr.classify import classify
 from auto_pr.planning import allocate
 from auto_pr.fix import fix_issue
 from auto_pr.email_report import build_html, send_email
+from auto_pr.telegram_report import send_telegram
 from auto_pr.github import TRIED_LABEL
 from auto_pr.models import ResultRow
 
@@ -115,10 +116,19 @@ def run(config_path: str = DEFAULT_CONFIG, work_root: str = DEFAULT_WORK,
         "failed": sum(1 for r in rows if r.status == "failed"),
         "deferred": sum(1 for r in rows if r.status == "deferred"),
     }
-    html = build_html(stats, rows)
     prefix = "[auto-pr][DRY-RUN] " if dry_run else "[auto-pr] "
     action = f"将修复 {stats['would_fix']}" if dry_run else f"修复 {stats['fixed']}"
     subject = (f"{prefix}{datetime.date.today().isoformat()} "
                f"{action} / 跳过 {stats['skipped']} / 失败 {stats['failed']}")
-    send_email(cfg, subject, html)
+
+    if cfg.email_enabled:
+        try:
+            send_email(cfg, subject, build_html(stats, rows))
+        except Exception as e:  # noqa: BLE001 — 单渠道失败不应中断整体
+            _log(log_dir, f"邮件发送失败: {e}")
+    if cfg.telegram_enabled:
+        try:
+            send_telegram(cfg, stats, rows, dry_run=dry_run)
+        except Exception as e:  # noqa: BLE001
+            _log(log_dir, f"Telegram 发送失败: {e}")
     _log(log_dir, f"完成: {stats}")
