@@ -16,6 +16,16 @@ class Config:
     max_total: int
     fix_timeout_seconds: int
     claude_model: str | None = None
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+
+    @property
+    def email_enabled(self) -> bool:
+        return all([self.smtp_host, self.smtp_user, self.smtp_password, self.to])
+
+    @property
+    def telegram_enabled(self) -> bool:
+        return bool(self.telegram_bot_token and self.telegram_chat_id)
 
 
 def load_config(path: str) -> Config:
@@ -24,6 +34,7 @@ def load_config(path: str) -> Config:
 
     smtp = data.get("smtp", {})
     run = data.get("run", {})
+    telegram = data.get("telegram", {})
 
     cfg = Config(
         smtp_host=smtp.get("host", ""),
@@ -37,15 +48,10 @@ def load_config(path: str) -> Config:
         max_total=int(run.get("max_total", 9)),
         fix_timeout_seconds=int(run.get("fix_timeout_seconds", 1800)),
         claude_model=run.get("claude_model") or None,
+        telegram_bot_token=telegram.get("bot_token", ""),
+        telegram_chat_id=telegram.get("chat_id", ""),
     )
 
-    required = {
-        "smtp.host": cfg.smtp_host,
-        "smtp.user": cfg.smtp_user,
-        "smtp.password": cfg.smtp_password,
-        "smtp.to": cfg.to,
-    }
-    missing = [k for k, v in required.items() if not v]
-    if missing:
-        raise ValueError(f"config 缺少必填字段: {', '.join(missing)}")
+    if not (cfg.email_enabled or cfg.telegram_enabled):
+        raise ValueError("至少需要配置一个通知渠道(SMTP 或 Telegram)")
     return cfg
