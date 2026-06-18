@@ -1,5 +1,47 @@
 import auto_pr.repos as repos
-from auto_pr.repos import parse_github_remote, discover_repos
+from auto_pr.repos import parse_github_remote, discover_repos, _default_branch
+
+
+class _R:
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def test_default_branch_from_local_origin_head(monkeypatch):
+    # 本地已设置 origin/HEAD 时,直接用它
+    def fake_run(cmd, cwd=None, timeout=None, check=False):
+        if cmd[3:4] == ["symbolic-ref"]:
+            return _R(returncode=0, stdout="refs/remotes/origin/main\n")
+        raise AssertionError(f"不该再调用其它命令: {cmd}")
+
+    monkeypatch.setattr(repos.shell, "run", fake_run)
+    assert _default_branch("/x") == "main"
+
+
+def test_default_branch_falls_back_to_remote_not_hardcoded_main(monkeypatch):
+    # 复现 bug:origin/HEAD 未设置时,应问远端真实默认分支(master),
+    # 而不是写死返回 main。
+    def fake_run(cmd, cwd=None, timeout=None, check=False):
+        if cmd[3:4] == ["symbolic-ref"]:
+            return _R(returncode=128, stderr="not a symbolic ref")
+        if cmd[3:5] == ["ls-remote", "--symref"]:
+            return _R(returncode=0,
+                      stdout="ref: refs/heads/master\tHEAD\nc8b2ded\tHEAD\n")
+        raise AssertionError(f"未预期的命令: {cmd}")
+
+    monkeypatch.setattr(repos.shell, "run", fake_run)
+    assert _default_branch("/x") == "master"
+
+
+def test_default_branch_final_fallback(monkeypatch):
+    # 两条都拿不到时,最后才回退 main
+    def fake_run(cmd, cwd=None, timeout=None, check=False):
+        return _R(returncode=128, stderr="boom")
+
+    monkeypatch.setattr(repos.shell, "run", fake_run)
+    assert _default_branch("/x") == "main"
 
 
 def test_parse_github_remote_https():
