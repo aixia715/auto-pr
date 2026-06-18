@@ -105,7 +105,8 @@ def run(config_path: str = DEFAULT_CONFIG, work_root: str = DEFAULT_WORK,
                             issue.title if issue else "", "failed", f"异常: {e}")
             _log(log_dir, f"{p.repo.name}#{p.item.number} 修复异常:\n{traceback.format_exc()}")
         rows.append(row)
-        _log(log_dir, f"{p.repo.name}#{p.item.number} -> {row.status}")
+        detail = f": {row.note}" if row.status == "failed" and row.note else ""
+        _log(log_dir, f"{p.repo.name}#{p.item.number} -> {row.status}{detail}")
 
     stats = {
         "repos": len(repos),

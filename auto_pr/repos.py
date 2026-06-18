@@ -15,6 +15,9 @@ def parse_github_remote(url: str) -> str | None:
     return f"{m.group(1)}/{m.group(2)}"
 
 
+_SYMREF_RE = re.compile(r"^ref:\s+refs/heads/(\S+)\s+HEAD", re.MULTILINE)
+
+
 def _default_branch(path: str) -> str:
     res = shell.run(
         ["git", "-C", path, "symbolic-ref", "refs/remotes/origin/HEAD"]
@@ -22,6 +25,15 @@ def _default_branch(path: str) -> str:
     if res.returncode == 0 and res.stdout.strip():
         # refs/remotes/origin/main -> main
         return res.stdout.strip().rsplit("/", 1)[-1]
+    # 本地未设置 origin/HEAD 时,问远端真实默认分支,
+    # 不要写死 main(否则 master 仓库会因 base 无效而创建 worktree 失败)。
+    ls = shell.run(
+        ["git", "-C", path, "ls-remote", "--symref", "origin", "HEAD"]
+    )
+    if ls.returncode == 0:
+        m = _SYMREF_RE.search(ls.stdout)
+        if m:
+            return m.group(1)
     return "main"
 
 
